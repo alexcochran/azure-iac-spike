@@ -1,0 +1,352 @@
+#------------------------------------------------------------------------------
+# Terragrunt CI/CD Pipeline for Azure Infrastructure
+# Runs validation on PRs, applies on merge to main
+# Supports multi-environment deployments with proper dependencies
+#------------------------------------------------------------------------------
+
+name: 'Terragrunt CI/CD'
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'modules/**'
+      - 'live/**'
+      - '.github/workflows/terragrunt.yml'
+      - '*.tfvars'
+      - 'terragrunt.hcl'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'modules/**'
+      - 'live/**'
+      - '.github/workflows/terragrunt.yml'
+      - '*.tfvars'
+      - 'terragrunt.hcl'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      action:
+        description: 'Terragrunt action'
+        required: true
+        default: 'plan'
+        type: choice
+        options:
+          - plan
+          - apply
+          - destroy
+      component:
+        description: 'Specific component to deploy (optional)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+env:
+  TG_VERSION: '0.54.0'
+  TF_VERSION: '1.6.0'
+  ARM_USE_OIDC: true
+  ARM_USE_AZUREAD: true
+
+jobs:
+  #----------------------------------------------------------------------------
+  # Validate Terragrunt configurations
+  #----------------------------------------------------------------------------
+  validate:
+    name: 'Validate'
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Setup Terragrunt
+        run: |
+          curl -L https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.TG_VERSION }}/terragrunt_linux_amd64.zip -o terragrunt.zip
+          unzip terragrunt.zip
+          sudo mv terragrunt /usr/local/bin/terragrunt
+          terragrunt version
+
+      - name: Validate Modules
+        run: |
+          for dir in modules/*/; do
+            echo "Validating $dir"
+            cd "$dir"
+            terraform init -backend=false
+            terraform validate
+            cd - > /dev/null
+          done
+
+      - name: Validate Terragrunt Configs
+        run: |
+          terragrunt run-all validate --terragrunt-non-interactive --terragrunt-working-dir live
+
+      - name: Check Formatting
+        run: |
+          terragrunt run-all fmt --terragrunt-non-interactive --terragrunt-working-dir live --check
+
+  #----------------------------------------------------------------------------
+  # Plan changes for each environment
+  #----------------------------------------------------------------------------
+  plan:
+    name: 'Plan - ${{ matrix.environment }}'
+    runs-on: ubuntu-latest
+    needs: validate
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
+    
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [dev] # Add staging, prod as needed
+        include:
+          - environment: dev
+            azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID_DEV }}
+
+    environment: ${{ matrix.environment }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Setup Terragrunt
+        run: |
+          curl -L https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.TG_VERSION }}/terragrunt_linux_amd64.zip -o terragrunt.zip
+          unzip terragrunt.zip
+          sudo mv terragrunt /usr/local/bin/terragrunt
+          terragrunt version
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ matrix.azure_subscription_id }}
+
+      - name: Terragrunt Plan
+        id: plan
+        working-directory: live/${{ matrix.environment }}
+        run: |
+          if [ -n "${{ github.event.inputs.component }}" ]; then
+            echo "Planning specific component: ${{ github.event.inputs.component }}"
+            terragrunt run-all plan --terragrunt-non-interactive --terragrunt-include-dir ${{ github.event.inputs.component }} 2>&1 | tee plan_output.txt
+          else
+            echo "Planning all components"
+            terragrunt run-all plan --terragrunt-non-interactive 2>&1 | tee plan_output.txt
+          fi
+          
+          echo "plan_output<<EOF" >> $GITHUB_OUTPUT
+          cat plan_output.txt >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+        env:
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ matrix.azure_subscription_id }}
+        continue-on-error: true
+
+      - name: Upload Plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgplan-${{ matrix.environment }}
+          path: live/${{ matrix.environment }}/**/*.tfplan
+
+      - name: Comment Plan on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const output = `### Terragrunt Plan - \`${{ matrix.environment }}\`
+            
+            #### Initialization ⚙️ \`${{ steps.plan.outcome }}\`
+            #### Plan 📖 \`${{ steps.plan.outcome }}\`
+            
+            <details><summary>Show Plan</summary>
+            
+            \`\`\`terraform
+            ${{ steps.plan.outputs.plan_output }}
+            \`\`\`
+            
+            </details>
+            
+            *Pusher: @${{ github.actor }}, Action: \`${{ github.event_name }}\`*`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: output
+            })
+
+      - name: Plan Status
+        if: steps.plan.outcome == 'failure'
+        run: exit 1
+
+  #----------------------------------------------------------------------------
+  # Apply changes (only on main branch)
+  #----------------------------------------------------------------------------
+  apply:
+    name: 'Apply - ${{ matrix.environment }}'
+    runs-on: ubuntu-latest
+    needs: [validate]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        environment: [dev] # Add staging, prod with proper dependencies
+        include:
+          - environment: dev
+            azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID_DEV }}
+
+    environment:
+      name: ${{ matrix.environment }}
+      url: https://portal.azure.com
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Setup Terragrunt
+        run: |
+          curl -L https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.TG_VERSION }}/terragrunt_linux_amd64.zip -o terragrunt.zip
+          unzip terragrunt.zip
+          sudo mv terragrunt /usr/local/bin/terragrunt
+          terragrunt version
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ matrix.azure_subscription_id }}
+
+      - name: Terragrunt Apply
+        working-directory: live/${{ matrix.environment }}
+        run: |
+          terragrunt run-all apply --terragrunt-non-interactive
+        env:
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ matrix.azure_subscription_id }}
+
+  #----------------------------------------------------------------------------
+  # Manual deployment job
+  #----------------------------------------------------------------------------
+  manual-deploy:
+    name: 'Manual Deploy - ${{ github.event.inputs.environment }}'
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    
+    environment:
+      name: ${{ github.event.inputs.environment }}
+      url: https://portal.azure.com
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Setup Terragrunt
+        run: |
+          curl -L https://github.com/gruntwork-io/terragrunt/releases/download/v${{ env.TG_VERSION }}/terragrunt_linux_amd64.zip -o terragrunt.zip
+          unzip terragrunt.zip
+          sudo mv terragrunt /usr/local/bin/terragrunt
+          terragrunt version
+
+      - name: Azure Login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terragrunt Action
+        working-directory: live/${{ github.event.inputs.environment }}
+        run: |
+          if [ -n "${{ github.event.inputs.component }}" ]; then
+            echo "Running ${{ github.event.inputs.action }} on component: ${{ github.event.inputs.component }}"
+            if [ "${{ github.event.inputs.action }}" == "destroy" ]; then
+              terragrunt run-all destroy --terragrunt-non-interactive --terragrunt-include-dir ${{ github.event.inputs.component }}
+            elif [ "${{ github.event.inputs.action }}" == "apply" ]; then
+              terragrunt run-all apply --terragrunt-non-interactive --terragrunt-include-dir ${{ github.event.inputs.component }}
+            else
+              terragrunt run-all plan --terragrunt-non-interactive --terragrunt-include-dir ${{ github.event.inputs.component }}
+            fi
+          else
+            echo "Running ${{ github.event.inputs.action }} on all components"
+            if [ "${{ github.event.inputs.action }}" == "destroy" ]; then
+              terragrunt run-all destroy --terragrunt-non-interactive
+            elif [ "${{ github.event.inputs.action }}" == "apply" ]; then
+              terragrunt run-all apply --terragrunt-non-interactive
+            else
+              terragrunt run-all plan --terragrunt-non-interactive
+            fi
+          fi
+        env:
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+  #----------------------------------------------------------------------------
+  # Clean up old artifacts
+  #----------------------------------------------------------------------------
+  cleanup:
+    name: 'Cleanup Artifacts'
+    runs-on: ubuntu-latest
+    needs: [plan, apply, manual-deploy]
+    if: always()
+    
+    steps:
+      - name: Delete Old Artifacts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+            });
+            
+            // Keep only the latest 5 artifacts
+            const artifactsToDelete = artifacts.data.artifacts.slice(5);
+            
+            for (const artifact of artifactsToDelete) {
+              await github.rest.actions.deleteArtifact({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                artifact_id: artifact.id,
+              });
+            }
